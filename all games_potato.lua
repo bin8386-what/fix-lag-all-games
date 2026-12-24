@@ -1,4 +1,4 @@
--- TSB Potato Graphics v18 — strong lag/ping fix + full revert
+-- TSB Potato Graphics v19 — long-session FPS drop fix
 
 local Players      = game:GetService("Players")
 local Lighting     = game:GetService("Lighting")
@@ -16,11 +16,12 @@ local CONFIG = {
     strip_terrain_deco    = true,
     sweep_batch           = 500,
     pending_batch         = 40,
-    retrack_interval      = 2.0,
+    retrack_interval      = 3.0,
+    cleanup_interval      = 10.0,
     fps_cap               = 240,
     render_quality        = 1,
-    network_send_rate     = 20,   -- hạ từ 60 -> 20 để đỡ nghẽn trên 5G hotspot
-    gc_pause              = 400,
+    network_send_rate     = 20,
+    gc_pause              = 200,
 }
 
 local EFFECT_CLASSES = {
@@ -75,6 +76,7 @@ local originals      = setmetatable({}, {__mode = "k"})
 local tracked        = setmetatable({}, {__mode = "k"})
 local processed      = setmetatable({}, {__mode = "k"})
 local colorApplied   = setmetatable({}, {__mode = "k"})
+local transpApplied  = setmetatable({}, {__mode = "k"})
 local suppressedList = {}
 local flagBackup     = {}
 
@@ -88,6 +90,7 @@ local pendingSet = setmetatable({}, {__mode = "k"})
 
 pcall(function()
     collectgarbage("setpause", CONFIG.gc_pause)
+    collectgarbage("setstepmul", 200)
 end)
 
 local function store(inst, key, val)
@@ -128,26 +131,57 @@ local function softenSequence(seq, amount)
     return ColorSequence.new(kps)
 end
 
+local function colorSeqEqual(a, b)
+    if a == b then return true end
+    if not a or not b then return false end
+    local ka, kb = a.Keypoints, b.Keypoints
+    if #ka ~= #kb then return false end
+    for i = 1, #ka do
+        if ka[i].Time ~= kb[i].Time then return false end
+        local ca, cb = ka[i].Value, kb[i].Value
+        if ca.R ~= cb.R or ca.G ~= cb.G or ca.B ~= cb.B then return false end
+    end
+    return true
+end
+
+local function numSeqEqual(a, b)
+    if a == b then return true end
+    if not a or not b then return false end
+    local ka, kb = a.Keypoints, b.Keypoints
+    if #ka ~= #kb then return false end
+    for i = 1, #ka do
+        if ka[i].Time ~= kb[i].Time or ka[i].Value ~= kb[i].Value then return false end
+    end
+    return true
+end
+
 local function applySoftColor(obj)
     local ok, cur = pcall(function() return obj.Color end)
     if not ok or not cur then return end
 
     local last = colorApplied[obj]
-    if last ~= nil then
-        local same = false
-        pcall(function() same = (cur == last) end)
-        if same then return end
-    end
+    if last and colorSeqEqual(cur, last) then return end
 
-    local o = originals[obj]
-    if not o then o = {}; originals[obj] = o end
-    o.Color = cur
+    store(obj, "Color", cur)
 
     local soft = softenSequence(cur, CONFIG.trail_soften)
     if soft then
         pcall(function() obj.Color = soft end)
         colorApplied[obj] = soft
     end
+end
+
+local function applyTrailTransparency(obj)
+    local t = CONFIG.trail_transparency
+    local seq = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, t[1]),
+        NumberSequenceKeypoint.new(0.5, t[2]),
+        NumberSequenceKeypoint.new(1, t[3]),
+    })
+    local last = transpApplied[obj]
+    if last and numSeqEqual(obj.Transparency, last) then return end
+    setProp(obj, "Transparency", seq)
+    transpApplied[obj] = seq
 end
 
 local function applyFlag(name, value)
@@ -272,12 +306,7 @@ local function applyEffect(obj)
                 applySoftColor(obj)
                 setProp(obj, "Texture", "")
                 setProp(obj, "LightEmission", 0)
-                local t = CONFIG.trail_transparency
-                setProp(obj, "Transparency", NumberSequence.new({
-                    NumberSequenceKeypoint.new(0, t[1]),
-                    NumberSequenceKeypoint.new(0.5, t[2]),
-                    NumberSequenceKeypoint.new(1, t[3]),
-                }))
+                applyTrailTransparency(obj)
                 local ws = obj.WidthScale
                 if ws and (ws.X > CONFIG.trail_max_width or ws.Y > CONFIG.trail_max_width) then
                     setProp(obj, "WidthScale", Vector2.new(
@@ -295,12 +324,7 @@ local function applyEffect(obj)
                 applySoftColor(obj)
                 setProp(obj, "Texture", "")
                 setProp(obj, "LightEmission", 0)
-                local t = CONFIG.trail_transparency
-                setProp(obj, "Transparency", NumberSequence.new({
-                    NumberSequenceKeypoint.new(0, t[1]),
-                    NumberSequenceKeypoint.new(0.5, t[2]),
-                    NumberSequenceKeypoint.new(1, t[3]),
-                }))
+                applyTrailTransparency(obj)
                 local w0 = obj.Width0 or 0
                 local w1 = obj.Width1 or 0
                 if w0 > CONFIG.beam_max_width then setProp(obj, "Width0", CONFIG.beam_max_width) end
@@ -335,6 +359,7 @@ local function revertAll()
     table.clear(tracked)
     table.clear(processed)
     table.clear(colorApplied)
+    table.clear(transpApplied)
 end
 
 local function applyLighting()
@@ -484,6 +509,65 @@ task.spawn(function()
     end
 end)
 
+local function pruneSuppressed()
+    for i = #suppressedList, 1, -1 do
+        local inst = suppressedList[i]
+        local o = originals[inst]
+        local drop = false
+
+        if not o then
+            drop = true
+        else
+            local parent = o._parent
+            if parent == nil then
+                drop = true
+            else
+                local okp, isDesc = pcall(function()
+                    return parent:IsDescendantOf(game)
+                end)
+                if not okp or not isDesc then
+                    drop = true
+                end
+            end
+            if not drop then
+                local ok = pcall(function() inst.Parent = nil end)
+                if not ok then drop = true end
+            end
+        end
+
+        if drop then
+            table.remove(suppressedList, i)
+            originals[inst] = nil
+            tracked[inst] = nil
+            colorApplied[inst] = nil
+            transpApplied[inst] = nil
+        end
+    end
+end
+
+task.spawn(function()
+    while true do
+        task.wait(CONFIG.cleanup_interval)
+        if enabled then
+            pruneSuppressed()
+
+            local dead = {}
+            for obj in pairs(tracked) do
+                if obj.Parent == nil then
+                    dead[#dead + 1] = obj
+                end
+            end
+            for _, obj in ipairs(dead) do
+                tracked[obj] = nil
+                colorApplied[obj] = nil
+                transpApplied[obj] = nil
+            end
+
+            pcall(function() collectgarbage("step") end)
+        end
+    end
+end)
+
 local function sweepAll()
     local list = Workspace:GetDescendants()
     for i = 1, #list, CONFIG.sweep_batch do
@@ -547,7 +631,7 @@ local introTitle = Instance.new("TextLabel")
 introTitle.Size                   = UDim2.new(0, 500, 0, 60)
 introTitle.Position               = UDim2.new(0.5, -250, 0.5, -60)
 introTitle.BackgroundTransparency = 1
-introTitle.Text                   = "TSB Potato Graphics v18"
+introTitle.Text                   = "TSB Potato Graphics v19"
 introTitle.TextColor3             = Color3.fromRGB(0, 255, 180)
 introTitle.TextScaled             = true
 introTitle.Font                   = Enum.Font.Code
@@ -558,7 +642,7 @@ local introSub = Instance.new("TextLabel")
 introSub.Size                   = UDim2.new(0, 500, 0, 30)
 introSub.Position               = UDim2.new(0.5, -250, 0.5, 20)
 introSub.BackgroundTransparency = 1
-introSub.Text                   = "strong lag/ping fix + softened trails"
+introSub.Text                   = "long-session cleanup + stable trails"
 introSub.TextColor3             = Color3.fromRGB(180, 180, 200)
 introSub.TextSize               = 16
 introSub.Font                   = Enum.Font.Code
@@ -653,4 +737,4 @@ end)
 enableAll()
 refreshButton()
 
-print("Potato Graphics v18 ready. Strong lag/ping fix.")
+print("Potato Graphics v19 ready. Long-session cleanup active.")
